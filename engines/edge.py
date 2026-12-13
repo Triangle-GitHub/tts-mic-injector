@@ -12,7 +12,7 @@ import threading
 import logging
 
 from engines.base import TTSEngine
-from config import EDGE_DEFAULT_VOICE, FFMPEG_PATH, EDGE_PITCH_MIN, EDGE_PITCH_MAX
+from config import EDGE_DEFAULT_VOICE, FFMPEG_PATH, EDGE_PITCH_MIN, EDGE_PITCH_MAX, _get_app_dir
 
 _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 
@@ -33,6 +33,7 @@ def check_edge_available() -> tuple:
     """Return (available, reason, setup_info)."""
     reasons = []
     setup = {"pip": [], "download": []}
+    app_dir = str(_get_app_dir())
     root = os.path.dirname(os.path.dirname(__file__))
 
     if edge_tts is None:
@@ -42,6 +43,8 @@ def check_edge_available() -> tuple:
     ffmpeg_found = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
     if not ffmpeg_found:
         for candidate in [
+            os.path.join(app_dir, "tools", "ffmpeg.exe"),
+            os.path.join(app_dir, "ffmpeg.exe"),
             os.path.join(root, "tools", "ffmpeg.exe"),
             os.path.join(root, "ffmpeg.exe"),
         ]:
@@ -100,16 +103,20 @@ class EdgeEngine(TTSEngine):
         return self._voices_ready.is_set()
 
     def _fetch_voices_bg(self):
+        loop = None
         try:
             loop = asyncio.new_event_loop()
-            voices = loop.run_until_complete(self._list_voices_async())
-            loop.close()
+            voices = loop.run_until_complete(
+                asyncio.wait_for(self._list_voices_async(), timeout=30)
+            )
             if voices:
                 self._voices = voices
             logger.info(f"Edge TTS 在线语音列表已更新，{len(self._voices)} 个语音")
         except Exception as e:
             logger.error(f"获取Edge语音列表失败: {e}")
         finally:
+            if loop is not None:
+                loop.close()
             self._voices_ready.set()
 
     async def _list_voices_async(self):
@@ -164,6 +171,7 @@ class EdgeEngine(TTSEngine):
 
         mp3_path = None
         wav_path = None
+        loop = None
         try:
             fd, mp3_path = tempfile.mkstemp(suffix=".mp3", prefix="tts_edge_")
             os.close(fd)
@@ -171,10 +179,20 @@ class EdgeEngine(TTSEngine):
             os.close(fd)
 
             loop = asyncio.new_event_loop()
-            loop.run_until_complete(
-                self._async_synthesize(text, self._current_voice, rate_str, vol_str, pitch_str, mp3_path)
-            )
-            loop.close()
+            try:
+                loop.run_until_complete(
+                    asyncio.wait_for(
+                        self._async_synthesize(
+                            text, self._current_voice, rate_str, vol_str, pitch_str, mp3_path
+                        ),
+                        timeout=60,
+                    )
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError("Edge TTS 合成超时")
+            finally:
+                loop.close()
+                loop = None
 
             self._mp3_to_wav(mp3_path, wav_path)
             return wav_path
@@ -186,6 +204,8 @@ class EdgeEngine(TTSEngine):
                     pass
             raise
         finally:
+            if loop is not None:
+                loop.close()
             if mp3_path and os.path.exists(mp3_path):
                 try:
                     os.unlink(mp3_path)
@@ -201,8 +221,11 @@ class EdgeEngine(TTSEngine):
     def _mp3_to_wav(self, mp3_path, wav_path):
         ffmpeg_exe = FFMPEG_PATH
         if not shutil.which(ffmpeg_exe):
+            app_dir = str(_get_app_dir())
             root = os.path.dirname(os.path.dirname(__file__))
             for candidate in [
+                os.path.join(app_dir, "tools", "ffmpeg.exe"),
+                os.path.join(app_dir, "ffmpeg.exe"),
                 os.path.join(root, "tools", "ffmpeg.exe"),
                 os.path.join(root, "ffmpeg.exe"),
             ]:
@@ -215,12 +238,15 @@ class EdgeEngine(TTSEngine):
                  "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1",
                  wav_path],
                 capture_output=True,
+                timeout=30,
                 creationflags=_CREATION_FLAGS,
             )
             if result.returncode != 0:
                 raise RuntimeError(
                     f"ffmpeg 转换失败:\n{result.stderr.decode('utf-8', errors='replace')}"
                 )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("ffmpeg 转换超时")
         except FileNotFoundError:
             raise RuntimeError(
                 "未找到 ffmpeg。Edge TTS 需要 ffmpeg 将 MP3 转换为 WAV。\n"

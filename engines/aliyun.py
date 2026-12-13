@@ -82,8 +82,15 @@ class _AliyunCallback(QwenTtsRealtimeCallback if QwenTtsRealtimeCallback else ob
         if not self._complete.is_set():
             self._complete.set()
 
-    def wait_for_finished(self, timeout=ALIYUN_SYNTH_TIMEOUT):
-        self._complete.wait(timeout=timeout)
+    def close(self):
+        if getattr(self, "_file", None) and not self._file.closed:
+            try:
+                self._file.close()
+            except Exception:
+                pass
+
+    def wait_for_finished(self, timeout=ALIYUN_SYNTH_TIMEOUT) -> bool:
+        return self._complete.wait(timeout=timeout)
 
 
 class AliyunEngine(TTSEngine):
@@ -182,6 +189,7 @@ class AliyunEngine(TTSEngine):
         fd, wav_path = tempfile.mkstemp(suffix=".wav", prefix="tts_aliyun_")
         os.close(fd)
 
+        callback = None
         try:
             callback = _AliyunCallback(pcm_path)
 
@@ -194,7 +202,9 @@ class AliyunEngine(TTSEngine):
             )
             rt.append_text(text)
             rt.finish()
-            callback.wait_for_finished()
+            if not callback.wait_for_finished(timeout=ALIYUN_SYNTH_TIMEOUT):
+                raise RuntimeError("Aliyun TTS 合成超时")
+            callback.close()
 
             with open(pcm_path, "rb") as f:
                 pcm_data = f.read()
@@ -215,6 +225,8 @@ class AliyunEngine(TTSEngine):
                     pass
             raise
         finally:
+            if callback is not None:
+                callback.close()
             if os.path.exists(pcm_path):
                 try:
                     os.unlink(pcm_path)

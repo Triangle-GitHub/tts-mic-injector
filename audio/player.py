@@ -30,6 +30,19 @@ except ImportError:
 logger = logging.getLogger("TTSMicInjector")
 
 
+def _is_virtual_mic_name(name: str) -> bool:
+    """判断设备名称是否匹配 VB-Cable 虚拟麦克风关键词。"""
+    lower = (name or "").lower()
+    return any(kw.lower() in lower for kw in VB_CABLE_KEYWORDS)
+
+
+def _get_default_host_api_index(p) -> int | None:
+    try:
+        return p.get_default_host_api_info()["index"]
+    except Exception:
+        return None
+
+
 class AudioPlayer:
     """管理音频播放到 VB-Cable 和可选的监听设备。"""
 
@@ -54,13 +67,19 @@ class AudioPlayer:
 
         p = pyaudio.PyAudio()
         try:
-            for i in range(p.get_device_count()):
-                info = p.get_device_info_by_index(i)
-                if info["maxOutputChannels"] == 0:
-                    continue
-                name = info["name"]
-                for kw in VB_CABLE_KEYWORDS:
-                    if kw.lower() in name.lower():
+            default_api = _get_default_host_api_index(p)
+            count = p.get_device_count()
+            # 优先在默认 Host API（Windows 下为 MME）中查找，避免匹配到不兼容采样率的驱动接口
+            api_filters = (default_api, None) if default_api is not None else (None,)
+            for target_api in api_filters:
+                for i in range(count):
+                    info = p.get_device_info_by_index(i)
+                    if target_api is not None and info.get("hostApi") != target_api:
+                        continue
+                    if info["maxOutputChannels"] == 0:
+                        continue
+                    name = info["name"]
+                    if _is_virtual_mic_name(name):
                         logger.info(f"找到虚拟麦克风输出设备: [{i}] {name}")
                         return AudioDevice(id=i, label=name, is_virtual=True)
             raise RuntimeError(
@@ -73,16 +92,27 @@ class AudioPlayer:
 
     @staticmethod
     def list_output_devices() -> list:
-        """返回所有输出设备 [AudioDevice, ...]。"""
+        """返回默认 Host API 下的可用输出设备 [AudioDevice, ...]（排除虚拟麦克风）。"""
         if pyaudio is None:
             return []
         p = pyaudio.PyAudio()
         try:
-            devices = []
-            for i in range(p.get_device_count()):
-                info = p.get_device_info_by_index(i)
-                if info["maxOutputChannels"] > 0:
-                    devices.append(AudioDevice(id=i, label=info["name"]))
+            default_api = _get_default_host_api_index(p)
+            count = p.get_device_count()
+
+            def _collect(target_api):
+                result = []
+                for i in range(count):
+                    info = p.get_device_info_by_index(i)
+                    if target_api is not None and info.get("hostApi") != target_api:
+                        continue
+                    if info["maxOutputChannels"] > 0 and not _is_virtual_mic_name(info["name"]):
+                        result.append(AudioDevice(id=i, label=info["name"]))
+                return result
+
+            devices = _collect(default_api)
+            if not devices and default_api is not None:
+                devices = _collect(None)
             return devices
         finally:
             p.terminate()
@@ -126,92 +156,98 @@ class AudioPlayer:
             raise RuntimeError("pyaudio 未安装")
 
         vb_index = self._device.id if self._device is not None else None
-        monitor_index = None
-        if monitor:
-            monitor_device = monitor_device or self.default_output_device()
-            monitor_index = monitor_device.id if monitor_device is not None else None
+        monitor_index = monitor_device.id if monitor_device is not None else None
 
         self._playing = True
         try:
-            wf = wave.open(wav_path, "rb")
             p = self._pyaudio = pyaudio.PyAudio()
+            with wave.open(wav_path, "rb") as wf:
+                sampwidth = wf.getsampwidth()
+                nchannels = wf.getnchannels()
+                framerate = wf.getframerate()
+                audio_format = p.get_format_from_width(sampwidth)
 
-            sampwidth = wf.getsampwidth()
-            nchannels = wf.getnchannels()
-            framerate = wf.getframerate()
-            audio_format = p.get_format_from_width(sampwidth)
-
-            # ── VB-Cable 输出流（可选） ──
-            need_downmix = False
-            if vb_index is not None:
-                try:
-                    self._stream = p.open(
-                        format=audio_format,
-                        channels=nchannels,
-                        rate=framerate,
-                        output=True,
-                        output_device_index=vb_index,
-                        frames_per_buffer=1024,
-                    )
-                except OSError:
-                    if nchannels > 1:
-                        logger.info(f"VB-Cable 不支持 {nchannels} 声道，转为单声道播放")
+                # ── VB-Cable 输出流（可选） ──
+                need_downmix = False
+                if vb_index is not None:
+                    try:
                         self._stream = p.open(
                             format=audio_format,
-                            channels=1,
+                            channels=nchannels,
                             rate=framerate,
                             output=True,
                             output_device_index=vb_index,
                             frames_per_buffer=1024,
                         )
-                        need_downmix = True
-                    else:
-                        raise
-            else:
-                logger.info("VB-Cable 未安装，跳过虚拟麦克风输出")
-                self._stream = None
+                    except OSError:
+                        if nchannels > 1:
+                            logger.info(f"VB-Cable 不支持 {nchannels} 声道，转为单声道播放")
+                            self._stream = p.open(
+                                format=audio_format,
+                                channels=1,
+                                rate=framerate,
+                                output=True,
+                                output_device_index=vb_index,
+                                frames_per_buffer=1024,
+                            )
+                            need_downmix = True
+                        else:
+                            raise
+                else:
+                    logger.info("VB-Cable 未安装，跳过虚拟麦克风输出")
+                    self._stream = None
 
-            # ── 监听输出流（可选） ──
-            if monitor:
-                try:
-                    kwargs = dict(
-                        format=audio_format,
-                        channels=nchannels,
-                        rate=framerate,
-                        output=True,
-                        frames_per_buffer=1024,
-                    )
-                    if monitor_index is not None:
-                        kwargs["output_device_index"] = monitor_index
-                    self._monitor_stream = p.open(**kwargs)
-                    logger.info("监听已启用")
-                except Exception as e:
-                    logger.warning(f"无法打开监听设备: {e}")
-                    self._monitor_stream = None
+                # ── 监听输出流（可选） ──
+                if monitor:
+                    skip_monitor = False
+                    if monitor_index is None:
+                        try:
+                            default_info = p.get_default_output_device_info()
+                        except Exception:
+                            default_info = None
+                        if default_info and _is_virtual_mic_name(default_info.get("name", "")):
+                            logger.warning("默认输出设备为 VB-Cable，跳过监听以避免回声")
+                            self._monitor_stream = None
+                            skip_monitor = True
 
-            # ── 播放循环 ──
-            chunk = 1024
-            data = wf.readframes(chunk)
-            while data and not stop_event.is_set():
-                if volume_getter:
-                    data = scale_volume(data, sampwidth, volume_getter())
+                    if not skip_monitor:
+                        try:
+                            kwargs = dict(
+                                format=audio_format,
+                                channels=nchannels,
+                                rate=framerate,
+                                output=True,
+                                frames_per_buffer=1024,
+                            )
+                            if monitor_index is not None:
+                                kwargs["output_device_index"] = monitor_index
+                            self._monitor_stream = p.open(**kwargs)
+                            logger.info("监听已启用")
+                        except Exception as e:
+                            logger.warning(f"无法打开监听设备: {e}")
+                            self._monitor_stream = None
 
-                # VB-Cable 输出：需要时降混为单声道
-                cable_data = (downmix_mono(data, sampwidth, nchannels)
-                              if need_downmix and nchannels > 1 else data)
-
-                if self._stream:
-                    self._stream.write(cable_data)
-                if self._monitor_stream:
-                    try:
-                        self._monitor_stream.write(data)
-                    except Exception:
-                        pass
+                # ── 播放循环 ──
+                chunk = 1024
                 data = wf.readframes(chunk)
+                while data and not stop_event.is_set():
+                    if volume_getter:
+                        data = scale_volume(data, sampwidth, volume_getter())
 
-            completed = not stop_event.is_set()
-            wf.close()
-            return completed
+                    # VB-Cable 输出：需要时降混为单声道
+                    cable_data = (downmix_mono(data, sampwidth, nchannels)
+                                  if need_downmix and nchannels > 1 else data)
+
+                    if self._stream:
+                        self._stream.write(cable_data)
+                    if self._monitor_stream:
+                        try:
+                            self._monitor_stream.write(data)
+                        except Exception:
+                            pass
+                    data = wf.readframes(chunk)
+
+                return not stop_event.is_set()
         finally:
             self._cleanup()
 

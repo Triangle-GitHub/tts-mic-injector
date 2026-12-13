@@ -40,6 +40,7 @@ class TTSService:
         self.engine = None
         self.engine_name = ""
         self._active_stops = []          # per-worker stop events
+        self._stops_lock = threading.Lock()
         self._is_playing = False
         self._playback_gen = 0
         self._mic_device = None          # AudioDevice | None
@@ -128,7 +129,8 @@ class TTSService:
 
         if not self._concurrent_mode:
             self.stop()
-            self._active_stops.clear()
+            with self._stops_lock:
+                self._active_stops.clear()
 
         self._is_playing = True
         self._playback_gen += 1
@@ -136,7 +138,8 @@ class TTSService:
         self._emit("status", "🔊 合成中...", "orange")
 
         worker_stop = threading.Event()
-        self._active_stops.append(worker_stop)
+        with self._stops_lock:
+            self._active_stops.append(worker_stop)
 
         monitor_device = (self._get_monitor_device()
                           if hasattr(self, '_get_monitor_device') else None)
@@ -190,7 +193,6 @@ class TTSService:
             logger.error(f"错误: {e}")
             if gen == self._playback_gen:
                 self._emit("status", f"❌ 错误: {str(e)}", "red")
-                self._emit("status", "🟢 就绪", "green")
         finally:
             if gen == self._playback_gen:
                 self._is_playing = False
@@ -201,14 +203,17 @@ class TTSService:
                 except OSError:
                     pass
             self._current_wav = None
-            if stop_evt in self._active_stops:
-                self._active_stops.remove(stop_evt)
+            with self._stops_lock:
+                if stop_evt in self._active_stops:
+                    self._active_stops.remove(stop_evt)
 
     def stop(self):
         """停止所有播放。"""
-        for evt in list(self._active_stops):
+        with self._stops_lock:
+            stops = list(self._active_stops)
+            self._active_stops.clear()
+        for evt in stops:
             evt.set()
-        self._active_stops.clear()
         self._is_playing = False
         self._emit("status", "🟢 就绪", "green")
 

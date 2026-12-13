@@ -10,7 +10,7 @@ import subprocess
 import logging
 
 from engines.base import TTSEngine
-from config import ESPEAK_PATH, SPEED_MIN, SPEED_MAX, ESPEAK_SYNTH_TIMEOUT
+from config import ESPEAK_PATH, SPEED_MIN, SPEED_MAX, ESPEAK_SYNTH_TIMEOUT, _get_app_dir
 
 _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 
@@ -21,9 +21,12 @@ def check_espeak_available() -> tuple:
     """Return (available, reason, setup_info)."""
     import config
     exe_name = config.ESPEAK_PATH
+    app_dir = str(_get_app_dir())
     root = os.path.dirname(os.path.dirname(__file__))
 
     search_paths = [
+        os.path.join(app_dir, "tools", exe_name),
+        os.path.join(app_dir, exe_name),
         os.path.join(root, "tools", exe_name),
         os.path.join(root, exe_name),
     ]
@@ -56,9 +59,12 @@ class EspeakEngine(TTSEngine):
         self._check_exists()
 
     def _check_exists(self):
+        app_dir = str(_get_app_dir())
         root = os.path.dirname(os.path.dirname(__file__))
         search_paths = [
             ESPEAK_PATH,
+            os.path.join(app_dir, "tools", ESPEAK_PATH),
+            os.path.join(app_dir, ESPEAK_PATH),
             os.path.join(root, "tools", ESPEAK_PATH),
         ]
         if not os.path.isfile(ESPEAK_PATH):

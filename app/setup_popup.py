@@ -20,6 +20,7 @@ from qfluentwidgets import (
     PushButton, PrimaryPushButton, BodyLabel, LineEdit,
     isDarkTheme,
 )
+from config import _get_app_dir
 
 logger = logging.getLogger("TTSMicInjector")
 
@@ -136,6 +137,7 @@ class SetupPopup(QFrame):
                 self.close()
                 return
 
+        orig_btn_text = self._install_btn.text()
         self._installing = True
         self._install_btn.setEnabled(False)
         self._install_btn.setText("安装中...")
@@ -143,24 +145,34 @@ class SetupPopup(QFrame):
 
         all_ok = True
 
-        for pkg in self._pip_packages:
-            logger.info(f"pip install {pkg} ...")
-            try:
-                result = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", pkg],
-                    capture_output=True, text=True, timeout=120,
-                    creationflags=_CREATION_FLAGS,
-                )
-                if result.returncode != 0:
-                    logger.error(f"pip install {pkg} 失败: {result.stderr}")
+        if getattr(sys, "frozen", False) and self._pip_packages:
+            logger.error("打包版本不支持自动运行 pip install，请使用源码运行或下载完整版")
+            if not self._download_items:
+                self._installing = False
+                self._install_btn.setEnabled(True)
+                self._install_btn.setText(orig_btn_text)
+                self._show_error("打包版本无法自动执行 pip 安装，请使用源码运行")
+                return
+            all_ok = False
+        else:
+            for pkg in self._pip_packages:
+                logger.info(f"pip install {pkg} ...")
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-m", "pip", "install", pkg],
+                        capture_output=True, text=True, timeout=120,
+                        creationflags=_CREATION_FLAGS,
+                    )
+                    if result.returncode != 0:
+                        logger.error(f"pip install {pkg} 失败: {result.stderr}")
+                        all_ok = False
+                    else:
+                        logger.info(f"pip install {pkg} 成功")
+                except Exception as e:
+                    logger.error(f"pip install {pkg} 异常: {e}")
                     all_ok = False
-                else:
-                    logger.info(f"pip install {pkg} 成功")
-            except Exception as e:
-                logger.error(f"pip install {pkg} 异常: {e}")
-                all_ok = False
 
-        root = os.path.join(os.path.dirname(os.path.dirname(__file__)), "tools")
+        root = str(_get_app_dir() / "tools")
         os.makedirs(root, exist_ok=True)
         for url, filename, inner_path in self._download_items:
             logger.info(f"下载 {filename} ...")

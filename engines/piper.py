@@ -10,7 +10,7 @@ import subprocess
 import logging
 
 from engines.base import TTSEngine
-from config import PIPER_PATH, PIPER_MODEL_DIR, PIPER_SYNTH_TIMEOUT, PIPER_LENGTH_SCALE_MIN, PIPER_LENGTH_SCALE_MAX
+from config import PIPER_PATH, PIPER_MODEL_DIR, PIPER_SYNTH_TIMEOUT, PIPER_LENGTH_SCALE_MIN, PIPER_LENGTH_SCALE_MAX, _get_app_dir
 
 _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 
@@ -22,12 +22,15 @@ def check_piper_available() -> tuple:
     import config
     exe_name = config.PIPER_PATH
     model_dir = config.PIPER_MODEL_DIR
+    app_dir = str(_get_app_dir())
     root = os.path.dirname(os.path.dirname(__file__))
 
     reasons = []
     setup = {"pip": [], "download": [], "open_url": None}
 
     search_paths = [
+        os.path.join(app_dir, "tools", exe_name),
+        os.path.join(app_dir, exe_name),
         os.path.join(root, "tools", exe_name),
         os.path.join(root, exe_name),
     ]
@@ -52,13 +55,19 @@ def check_piper_available() -> tuple:
                 "piper/piper",
             ))
 
-    model_path = os.path.join(root, model_dir)
+    model_path = os.path.join(app_dir, model_dir)
     if not os.path.isdir(model_path):
         os.makedirs(model_path, exist_ok=True)
     has_models = any(
         f.endswith(".onnx")
         for f in (os.listdir(model_path) if os.path.isdir(model_path) else [])
     )
+    if not has_models and root != app_dir:
+        fallback_model_path = os.path.join(root, model_dir)
+        has_models = any(
+            f.endswith(".onnx")
+            for f in (os.listdir(fallback_model_path) if os.path.isdir(fallback_model_path) else [])
+        )
     if not has_models:
         reasons.append("缺少 .onnx 模型")
         setup["open_url"] = "https://huggingface.co/rhasspy/piper-voices"
@@ -91,9 +100,12 @@ class PiperEngine(TTSEngine):
         logger.info(f"Piper 就绪，exe: {self._exe_path}, 模型: {len(self._models)} 个")
 
     def _find_exe(self):
+        app_dir = str(_get_app_dir())
         root = os.path.dirname(os.path.dirname(__file__))
         search_paths = [
             PIPER_PATH,
+            os.path.join(app_dir, "tools", PIPER_PATH),
+            os.path.join(app_dir, PIPER_PATH),
             os.path.join(root, "tools", PIPER_PATH),
         ]
         for p in os.environ.get("PATH", "").split(os.pathsep):
@@ -111,7 +123,7 @@ class PiperEngine(TTSEngine):
         )
 
     def _find_models(self):
-        model_dirs = [PIPER_MODEL_DIR]
+        model_dirs = [PIPER_MODEL_DIR, str(_get_app_dir() / PIPER_MODEL_DIR)]
         if self._exe_path:
             exe_dir = os.path.dirname(self._exe_path)
             model_dirs.append(os.path.join(exe_dir, "models"))
