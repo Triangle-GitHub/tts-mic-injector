@@ -159,6 +159,9 @@ class ChatWidget(QWidget):
     def _on_service_status(self, text, color):
         if "合成中" in text or "播放中" in text:
             self._pending_playback = False
+        elif "错误" in text:
+            self._pending_playback = False
+            self._sig_clear_playing.emit()
         elif "就绪" in text and not self._pending_playback:
             self._sig_clear_playing.emit()
 

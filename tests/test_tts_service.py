@@ -360,3 +360,46 @@ class TestMonitorDeviceGetter(unittest.TestCase):
         s.set_monitor_device_getter(lambda: None)
         monitor_device = s._get_monitor_device() if hasattr(s, "_get_monitor_device") else None
         self.assertIsNone(monitor_device)
+
+
+class TestErrorStatusAndConcurrency(unittest.TestCase):
+    """错误状态不被覆盖，且 _active_stops 在并发 stop/worker 下线程安全。"""
+
+    def test_error_status_not_overwritten_by_ready(self):
+        s = TTSService()
+        s.engine = MagicMock()
+        s.engine.synthesize.side_effect = RuntimeError("network failed")
+
+        statuses = []
+        s.on("status", lambda text, color: statuses.append((text, color)))
+
+        s.speak("hello", 100, 1.0)
+        for _ in range(100):
+            if any("错误" in text for text, _ in statuses):
+                break
+            time.sleep(0.02)
+
+        self.assertTrue(statuses)
+        self.assertEqual(statuses[-1][1], "red")
+        self.assertIn("❌ 错误: network failed", statuses[-1][0])
+
+    def test_concurrent_stop_and_worker_cleanup_no_value_error(self):
+        s = TTSService()
+        self.assertTrue(hasattr(s, "_stops_lock"))
+        s.engine = MagicMock()
+        gate = threading.Event()
+        s.engine.synthesize.side_effect = lambda *a: (gate.wait(timeout=2), "/tmp/fake.wav")[1]
+
+        with patch("service.tts_service.AudioPlayer") as mock_player_cls:
+            mock_player = MagicMock()
+            mock_player.play.return_value = True
+            mock_player_cls.return_value = mock_player
+
+            s.concurrent_mode = True
+            for _ in range(5):
+                s.speak("hello", 100, 1.0)
+            s.stop()
+            gate.set()
+            time.sleep(0.1)
+
+        self.assertEqual(s._active_stops, [])

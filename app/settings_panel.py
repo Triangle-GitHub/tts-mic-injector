@@ -57,6 +57,8 @@ except ImportError:
 
 logger = logging.getLogger("TTSMicInjector")
 
+_SYSTEM_DEFAULT_MONITOR = "跟随系统默认"
+
 
 class _VolumeSlider(Slider):
     def _drawHorizonTick(self, painter):
@@ -85,7 +87,9 @@ class SettingsPanel(QWidget):
         super().__init__(parent)
         self._service = service
         self._voice_id_map = {}
-        self._monitor_devices = {}
+        self._monitor_device_list = [(_SYSTEM_DEFAULT_MONITOR, None)]
+        self._monitor_enabled_cache = bool(MONITOR_ENABLED_DEFAULT)
+        self._volume_cache = VOLUME_DEFAULT / 100.0
         self._theme_callback = None
         self._vbcable_prompted = False
         self._installer = None
@@ -142,10 +146,10 @@ class SettingsPanel(QWidget):
     # ── Service getter 注入 ──
 
     def _inject_service_getters(self):
-        self._service.set_monitor_state_getter(lambda: self._monitor_switch.isChecked())
+        self._service.set_monitor_state_getter(lambda: self._monitor_enabled_cache)
         self._service.set_monitor_device_getter(self._get_monitor_device)
         self._service.set_pitch_getter(lambda: self._pitch_slider.value())
-        self._service.set_volume_getter(lambda: self._volume_slider.value() / 100.0)
+        self._service.set_volume_getter(lambda: self._volume_cache)
 
     def set_remote_receiver(self, receiver):
         self._remote_receiver = receiver
@@ -728,6 +732,7 @@ class SettingsPanel(QWidget):
         self._speed_label.setText(str(int(val)))
 
     def _on_vol_change(self, val):
+        self._volume_cache = val / 100.0
         self._volume_label.setText(f"{int(val)}%")
 
     def _on_pitch_change(self, val):
@@ -738,6 +743,7 @@ class SettingsPanel(QWidget):
     # ── 监听 / 主题 ──
 
     def _on_monitor_toggle(self, checked):
+        self._monitor_enabled_cache = bool(checked)
         if checked:
             self._populate_monitor_devices()
             self._monitor_combo.show()
@@ -745,30 +751,49 @@ class SettingsPanel(QWidget):
             self._monitor_combo.hide()
 
     def _populate_monitor_devices(self):
-        old_name = self._monitor_combo.text()
+        prev_idx = self._monitor_combo.currentIndex()
+        prev_device = (
+            self._monitor_device_list[prev_idx][1]
+            if 0 <= prev_idx < len(self._monitor_device_list)
+            else None
+        )
+
         devices = self._service.list_output_devices()
-        self._monitor_devices = {d.label: d for d in devices}
-        self._monitor_combo.clear()
-        self._monitor_combo.addItems(list(self._monitor_devices.keys()))
+        new_list = [(_SYSTEM_DEFAULT_MONITOR, None)]
+        for d in devices:
+            if d.is_virtual or "CABLE" in d.label.upper() or "TTS MIC" in d.label.upper():
+                continue
+            new_list.append((d.label, d))
 
-        # 保留旧选择
-        if old_name and old_name in self._monitor_devices:
-            self._monitor_combo.setText(old_name)
-            return
+        self._monitor_device_list = new_list
+        self._monitor_combo.blockSignals(True)
+        try:
+            self._monitor_combo.clear()
+            self._monitor_combo.addItems([label for label, _ in new_list])
 
-        # 旧选择已消失，优先选非 CABLE 设备
-        for name in self._monitor_devices:
-            if "CABLE" not in name.upper() and "TTS MIC" not in name.upper():
-                self._monitor_combo.setText(name)
-                return
-        if self._monitor_devices:
-            self._monitor_combo.setCurrentIndex(0)
+            target_idx = 0
+            if prev_device is not None:
+                for i, (_, dev) in enumerate(new_list[1:], start=1):
+                    if dev.id == prev_device.id:
+                        target_idx = i
+                        break
+                else:
+                    for i, (_, dev) in enumerate(new_list[1:], start=1):
+                        if dev.label == prev_device.label:
+                            target_idx = i
+                            break
+            self._monitor_combo.setCurrentIndex(target_idx)
+        finally:
+            self._monitor_combo.blockSignals(False)
 
     def _get_monitor_device(self):
-        """当前选中的监听设备（AudioDevice）；未开启监听时返回 None。"""
-        if not self._monitor_switch.isChecked():
+        """当前选中的监听设备（AudioDevice）；未开启监听或跟随系统默认时返回 None。"""
+        if not self._monitor_enabled_cache:
             return None
-        return self._monitor_devices.get(self._monitor_combo.text())
+        idx = self._monitor_combo.currentIndex()
+        if 0 <= idx < len(self._monitor_device_list):
+            return self._monitor_device_list[idx][1]
+        return None
 
     def set_theme_change_callback(self, callback):
         self._theme_callback = callback
